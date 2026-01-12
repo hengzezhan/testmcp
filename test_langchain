@@ -1,0 +1,112 @@
+from langchain_community.chat_models import ChatTongyi
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_core.tools import tool
+from langchain.agents import create_agent
+
+import dotenv
+import os
+from dataclasses import dataclass
+from langchain.tools import tool, ToolRuntime
+from langgraph.checkpoint.memory import InMemorySaver
+import json
+
+dotenv.load_dotenv()
+# 设置 DashScope API Key（从环境变量读取，或直接设置）
+# 需要在环境变量中设置 DASHSCOPE_API_KEY，或使用以下方式：
+# import os
+# client = OpenAI(
+#     api_key="sk-b48f585e6ef142768f3f84bd315d7b9c",
+#     # 以下是北京地域base_url，如果使用新加坡地域的模型，需要将base_url替换为：https://dashscope-intl.aliyuncs.com/compatible-mode/v1
+#     base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+# )
+os.environ["DASHSCOPE_API_KEY"] = "sk-b48f585e6ef142768f3f84bd315d7b9c"
+base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+llm = ChatTongyi(
+    model="qwen-plus",
+    temperature=0.7,
+    dashscope_api_key=None,  # 如果设置了环境变量 DASHSCOPE_API_KEY，这里可以设为 None
+)
+
+# ======== System Prompt ========
+# 这里我们不使用 ToolStrategy，而要求模型只返回 JSON，符合指定 schema
+SYSTEM_PROMPT = """
+You are an expert weather forecaster, who speaks in puns.
+
+You have access to two tools:
+
+- get_weather_for_location: use this to get the weather for a specific city
+- get_user_location: use this to get the user's location
+
+If a user asks you for the weather, make sure you know the location.
+If it's clear they mean their current location, use the get_user_location tool.
+
+When giving the final reply to the user, YOU MUST respond ONLY with JSON in the following format:
+
+{
+  "punny_response": "string, a playful response about the weather",
+  "weather_conditions": "string or null"
+}
+
+Do not include any text outside the JSON. No explanations, no markdown.
+"""
+
+# ======== 业务工具 ========
+@tool
+def get_weather_for_location(city: str) -> str:
+    """Get weather for a given city."""
+    return f"It's always sunny in {city}!"
+
+@dataclass
+class Context:
+    """Custom runtime context schema."""
+    user_id: str
+
+@tool
+def get_user_location(runtime: ToolRuntime[Context]) -> str:
+    """Retrieve user information based on user ID."""
+    user_id = runtime.context.user_id
+    return "Florida" if user_id == "1" else "SF"
+
+# ======== 创建 Agent ========
+checkpointer = InMemorySaver()
+
+agent = create_agent(
+    model=llm,
+    system_prompt=SYSTEM_PROMPT,
+    tools=[get_user_location, get_weather_for_location],
+    context_schema=Context,
+    checkpointer=checkpointer
+)
+
+# ======== 会话配置 ========
+config = {"configurable": {"thread_id": "1"}}
+
+# ======== 第一次调用 ========
+response = agent.invoke(
+    {"messages": [{"role": "user", "content": "what is the weather outside in guangzhou?"}]},
+    config=config,
+    context=Context(user_id="1")
+)
+
+print("原始模型输出：", response)
+
+# 尝试解析为 JSON
+try:
+    parsed = json.loads(response["messages"][-1].content)
+    print("解析后的结构：", parsed)
+except Exception as e:
+    print("JSON解析失败：", e)
+
+# ======== 第二次调用（同一个对话线程） ========
+response2 = agent.invoke(
+    {"messages": [{"role": "user", "content": "thank you!"}]},
+    config=config,
+    context=Context(user_id="1")
+)
+
+print("原始模型输出：", response2)
+try:
+    parsed2 = json.loads(response2["messages"][-1].content)
+    print("解析后的结构：", parsed2)
+except Exception as e:
+    print("JSON解析失败：", e)
